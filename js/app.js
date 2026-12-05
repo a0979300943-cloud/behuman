@@ -50,10 +50,58 @@
     strictMode: false,
     defaultWhiteNoise: true,
     rainVolume: 50,
+    musicSource: 'local',
     biliBgmOn: true,
     biliBgmMode: 'seq',
-    biliBgmVolume: 100
+    biliBgmVolume: 100,
+    biliMuted: false,
+    biliBgmList: [],
+    theme: 'night',
+    dailyGoal: 0,
+    lastTask: '',
+    lastBackupAt: 0,
+    lastBackupPromptAt: 0
   };
+
+  /* 版本号只在这里维护；导出、关于页和发布时保持同步 */
+  const APP_VERSION = '2.59';
+
+  const THEMES = ['night', 'sunset', 'tundra', 'deep', 'auto'];
+  const THEME_COLOR = { night: '#04060f', sunset: '#150b07', tundra: '#06100c', deep: '#08061a', dawn: '#f4efe6' };
+  const lightScheme = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)');
+
+  /* auto 跟随系统深浅：浅色偏好用 dawn，深色偏好用 night */
+  function resolvedTheme(name) {
+    if (name === 'auto') return (lightScheme && lightScheme.matches) ? 'dawn' : 'night';
+    return name;
+  }
+
+  /* 主题只改 :root 变量与背景层，不动数据 */
+  function applyTheme(name) {
+    const t = resolvedTheme(name);
+    if (t === 'night') document.documentElement.removeAttribute('data-theme');
+    else document.documentElement.setAttribute('data-theme', t);
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', THEME_COLOR[t] || THEME_COLOR.night);
+  }
+
+  /* 兼容旧设置：老用户没有 musicSource，按原来的 B 站开关推断来源 */
+  function normalizeSettings(raw) {
+    const src = raw || {};
+    const s = Object.assign({}, SETTINGS_DEFAULT, src);
+    if (!src.musicSource) {
+      const hasBili = Array.isArray(s.biliBgmList) && s.biliBgmList.length;
+      s.musicSource = (s.biliBgmOn !== false && hasBili) ? 'bili' : 'local';
+    }
+    if (['local', 'bili'].indexOf(s.musicSource) < 0) s.musicSource = 'local';
+    /* 旧版用音量滑块，0 视为静音；新版只有静音开关 */
+    if (typeof src.biliMuted !== 'boolean') s.biliMuted = Number(src.biliBgmVolume) === 0;
+    s.biliMuted = !!s.biliMuted;
+    if (THEMES.indexOf(s.theme) < 0) s.theme = 'night';
+    /* 旧版本可能存过网易云链接，已下线，顺手清掉 */
+    delete s.neteaseUrl;
+    return s;
+  }
 
   /* ---------------- 媒体文件存储（IndexedDB，存 Blob，容量大） ----------------
    * 键名随账号隔离：游客 audio / 账号 <代号>:audio */
@@ -141,13 +189,24 @@
     longestMinutes: 0,
     days: [],
     daily: {},
-    history: []
+    history: [],
+    achievements: {}
   });
 
   let state = Object.assign(freshState(), store.get(KEY.state, {}));
   if (!state.daily || typeof state.daily !== 'object') state.daily = {};
   if (!Array.isArray(state.history)) state.history = [];
-  let settings = Object.assign({}, SETTINGS_DEFAULT, store.get(KEY.settings, {}));
+  if (!state.achievements || typeof state.achievements !== 'object') state.achievements = {};
+  let settings = normalizeSettings(store.get(KEY.settings, {}));
+  applyTheme(settings.theme);
+  /* 「跟随系统」时，系统深浅色切换要立刻生效 */
+  if (lightScheme && lightScheme.addEventListener) {
+    lightScheme.addEventListener('change', () => {
+      if (settings.theme === 'auto') applyTheme('auto');
+    });
+  } else if (lightScheme && lightScheme.addListener) {
+    lightScheme.addListener(() => { if (settings.theme === 'auto') applyTheme('auto'); });
+  }
 
   const saveState = () => store.set(KEY.state, state);
   const saveSettings = () => store.set(KEY.settings, settings);
@@ -189,7 +248,8 @@
     state = Object.assign(freshState(), store.get(KEY.state, {}));
     if (!state.daily || typeof state.daily !== 'object') state.daily = {};
     if (!Array.isArray(state.history)) state.history = [];
-    settings = Object.assign({}, SETTINGS_DEFAULT, store.get(KEY.settings, {}));
+    if (!state.achievements || typeof state.achievements !== 'object') state.achievements = {};
+    settings = normalizeSettings(store.get(KEY.settings, {}));
     renderStats();
     if (typeof syncSettingsUI === 'function') syncSettingsUI();
     if (typeof bookOnAccountChanged === 'function') bookOnAccountChanged();
@@ -318,14 +378,24 @@
     box.innerHTML = html;
   }
 
-  /* ---------------- Toast ---------------- */
+  /* ---------------- Toast ----------------
+   * 队列：前一条还没消失时，后来的排队，避免成就提示把「已保存」顶掉 */
   let toastTimer = null;
-  function toast(msg) {
+  const toastQueue = [];
+  function showToastNow(msg) {
     const el = $('#toast');
     el.textContent = msg;
     el.hidden = false;
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { el.hidden = true; }, 2200);
+    toastTimer = setTimeout(() => {
+      toastTimer = null;
+      if (toastQueue.length) showToastNow(toastQueue.shift());
+      else el.hidden = true;
+    }, 2200);
+  }
+  function toast(msg) {
+    if (toastTimer) { toastQueue.push(msg); return; }
+    showToastNow(msg);
   }
 
   /* ---------------- 弹窗通用（含焦点管理） ---------------- */
@@ -603,6 +673,7 @@
     requestAnimationFrame(() => $('#app').classList.add('app--in'));
     renderStats();
     setTimeout(checkLiveSession, 700);
+    setTimeout(maybePromptBackup, 4200);
   }
 
   /* ---------------- 开始专注 ----------------
@@ -624,6 +695,9 @@
     round: 0,
     totalRounds: 0,
     cycleMinutes: 0,
+    paused: false,
+    pausedAt: 0,
+    task: '',
     statuses: [
       '正在屏住呼吸…',
       '巷口有脚步声经过…',
@@ -673,8 +747,8 @@
     const box = $('#focus-bili');
     box.innerHTML = '';
     const f = document.createElement('iframe');
-    /* B站外链播放器不支持分级音量，仅 muted 0/1：滑块为 0 时静音，其余档位原声 */
-    const muted = Number(settings.biliBgmVolume) === 0 ? 1 : 0;
+    /* B站外链播放器只支持 muted 0/1，不能再分档 */
+    const muted = settings.biliMuted ? 1 : 0;
     f.src = 'https://player.bilibili.com/player.html?' +
       (parsed.t === 'bv' ? 'bvid=' + parsed.id : 'aid=' + parsed.id) +
       '&autoplay=1&muted=' + muted + '&danmaku=0';
@@ -769,7 +843,7 @@
         if (rp && rp.catch) rp.catch(() => {});
       } catch (e) {}
     }
-    if (settings.biliBgmOn) {
+    if (settings.musicSource === 'bili') {
       const ids = biliBgmIds();
       if (ids.length) {
         /* 休息结束时 iframe 仍在播（音乐贯穿休息），不重置播放，只恢复 🎵 显示 */
@@ -834,6 +908,7 @@
     $$('#round-count-options button').forEach(b =>
       b.classList.toggle('active', Number(b.dataset.rounds) === 3));
     $('#round-custom').value = '';
+    $('#focus-task').value = settings.lastTask || '';
   }
 
   function chosenMinutes() {
@@ -928,7 +1003,10 @@
       totalRounds = r;
     }
 
+    const task = ($('#focus-task').value || '').trim().slice(0, 24);
     closeModal('focus-setup');
+    focus.task = task;
+    if (task) { settings.lastTask = task; saveSettings(); }
     focus.continuous = cont;
     focus.focusMin = min;
     focus.breakMs = breakMin * 60000;
@@ -953,6 +1031,9 @@
       breakMs: focus.breakMs,
       cycleMinutes: focus.cycleMinutes,
       awayTotal: focus.awayTotal || 0,
+      paused: !!focus.paused,
+      pausedAt: focus.pausedAt || 0,
+      task: focus.task || '',
       sessionStart: focus.sessionStart || Date.now(),
       savedAt: Date.now()
     });
@@ -979,6 +1060,8 @@
     $('#break-tips').hidden = true;
     $('#break-actions').hidden = true;
     $('#focus-abort').hidden = false;
+    $('#focus-pause').hidden = !!settings.strictMode;
+    setPauseUI(false);
     renderRisk();
   }
 
@@ -987,6 +1070,7 @@
     focus.timer = setInterval(tick, 250);
     clearInterval(focus.statusTimer);
     focus.statusTimer = setInterval(() => {
+      if (!focus.running || focus.paused) return;
       focus.statusIdx = (focus.statusIdx + 1) % focus.statuses.length;
       const t = focus.statuses[focus.statusIdx];
       $('#focus-status').textContent = t;
@@ -1007,6 +1091,8 @@
     focus.awayTotal = 0;
     focus.failReason = '';
     focus.failing = false;
+    focus.paused = false;
+    focus.pausedAt = 0;
     if (focus.round === 1) focus.sessionStart = Date.now();
     focus.statusIdx = 0;
 
@@ -1021,6 +1107,8 @@
   function beginBreak() {
     stopStatusSfx();
     focus.phase = 'break';
+    focus.paused = false;
+    focus.pausedAt = 0;
     focus.totalMs = focus.breakMs;
     focus.endAt = Date.now() + focus.breakMs;
     $('#focus-warning').hidden = true;
@@ -1036,6 +1124,7 @@
     $('#break-tips').hidden = false;
     $('#break-actions').hidden = false;
     $('#focus-abort').hidden = true;
+    $('#focus-pause').hidden = true;
     document.title = '☕ 休息中 ' + fmtTime(focus.breakMs) + ' · behuman';
     sfx.select();
     saveLive();
@@ -1076,11 +1165,14 @@
 
   function tick() {
     if (focus.failing) return;
-    const remain = focus.endAt - Date.now();
+    /* 暂停时把「现在」固定在暂停那一刻，画面与计时都不再走 */
+    const now = focus.paused ? focus.pausedAt : Date.now();
+    const remain = focus.endAt - now;
     $('#focus-timer').textContent = fmtTime(remain);
     const pct = Math.max(0, remain / focus.totalMs);
     $('#focus-bar').style.width = (pct * 100).toFixed(1) + '%';
     $('#focus-percent').textContent = Math.round(pct * 100) + '%';
+    if (focus.paused) return;
 
     if (focus.phase === 'focus') {
       document.title = '🛸 专注中 ' + fmtTime(remain) + ' · behuman';
@@ -1136,6 +1228,8 @@
     const cycleMins = focus.cycleMinutes;
     focus.running = false;
     focus.failing = false;
+    focus.paused = false;
+    focus.pausedAt = 0;
     focus.phase = 'idle';
     clearInterval(focus.timer);
     clearInterval(focus.statusTimer);
@@ -1161,8 +1255,11 @@
       mins: recMins,
       ok: !!success,
       rounds: cycleRounds,
+      strict: !!settings.strictMode,
+      note: focus.task || '',
       reason: focus.failReason || (aborted ? 'abort' : (success ? 'done' : 'caught'))
     });
+    if (success) checkAchievements(true);
     focus.failReason = '';
     showResult(success, success ? (wasContinuous ? cycleMins : focus.minutes) : 0, aborted,
       { continuous: wasContinuous, rounds: cycleRounds, cycleMins: cycleMins });
@@ -1173,7 +1270,10 @@
     focus.totalRounds = 0;
     focus.cycleMinutes = 0;
     focus.focusMin = 0;
+    focus.task = '';
   }
+
+  let lastResult = null;
 
   function showResult(ok, minutes, aborted, extra) {
     const title = $('#result-title');
@@ -1223,11 +1323,273 @@
           '<div><strong>' + (state.success || 0) + ' 次</strong><small>成功次数</small></div>';
       }
     }
+    lastResult = {
+      ok: !!ok,
+      minutes: Math.max(0, Number(minutes) || 0),
+      aborted: !!aborted,
+      continuous: !!(extra && extra.continuous),
+      rounds: extra ? Number(extra.rounds) || 0 : 0,
+      at: Date.now()
+    };
     openModal('focus-result');
   }
 
+  /* ---------------- 战绩卡 ---------------- */
+  const CARD_FONT = '"PingFang SC","Microsoft YaHei","Noto Sans SC",system-ui,sans-serif';
+
+  function cardColor(name, fallback) {
+    const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    return v || fallback;
+  }
+
+  function hexToRgb(hex) {
+    let h = String(hex || '').trim().replace('#', '');
+    if (h.length === 3) h = h.split('').map((c) => c + c).join('');
+    if (!/^[0-9a-f]{6}$/i.test(h)) return { r: 7, g: 18, b: 24 };
+    return {
+      r: parseInt(h.slice(0, 2), 16),
+      g: parseInt(h.slice(2, 4), 16),
+      b: parseInt(h.slice(4, 6), 16)
+    };
+  }
+
+  function rgba(hex, a) {
+    const c = hexToRgb(hex);
+    return 'rgba(' + c.r + ',' + c.g + ',' + c.b + ',' + a + ')';
+  }
+
+  function loadImage(src) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error('image load failed'));
+      img.src = src;
+    });
+  }
+
+  async function avatarImage() {
+    const p = profileData();
+    const custom = customAvatar(p);
+    if (custom) {
+      try { return await loadImage(custom); } catch (e) { /* 损坏的自定义图退回预设 */ }
+    }
+    const svg = avatarSVG(p.avatar, 256).replace('<svg ', '<svg xmlns="http://www.w3.org/2000/svg" ');
+    return loadImage('data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg));
+  }
+
+  function cardRoundRect(ctx, x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  function cardWrap(ctx, text, maxWidth, maxLines) {
+    const chars = String(text || '').split('');
+    const lines = [];
+    let line = '';
+    for (let i = 0; i < chars.length; i++) {
+      const test = line + chars[i];
+      if (line && ctx.measureText(test).width > maxWidth) {
+        lines.push(line);
+        line = chars[i];
+        if (lines.length === maxLines) break;
+      } else {
+        line = test;
+      }
+    }
+    if (lines.length < maxLines && line) lines.push(line);
+    return lines;
+  }
+
+  const SHARE_QUOTES_OK = [
+    '藏得很好，明天继续。',
+    '没有人发现，今天也是合格的人类。',
+    '屏住呼吸的这段时间，只属于你。'
+  ];
+  const SHARE_QUOTES_FAIL = [
+    '被看见也没关系，下一次藏得更深。',
+    '现形一次，不算什么。',
+    '伪装是练出来的，再来。'
+  ];
+
+  async function buildShareCard(res) {
+    const W = 1080;
+    const H = 1440;
+    const canvas = document.createElement('canvas');
+    canvas.width = W;
+    canvas.height = H;
+    const ctx = canvas.getContext('2d');
+
+    const bg = cardColor('--bg', '#04060f');
+    const cyan = cardColor('--cyan', '#7ce8ff');
+    const text = cardColor('--text', '#eaf4ff');
+    const dim = cardColor('--text-dim', '#93a6c8');
+
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, W, H);
+
+    const wash = ctx.createLinearGradient(0, 0, 0, H);
+    wash.addColorStop(0, rgba(cyan, 0.14));
+    wash.addColorStop(0.42, rgba(cyan, 0));
+    wash.addColorStop(1, 'rgba(0,0,0,0.42)');
+    ctx.fillStyle = wash;
+    ctx.fillRect(0, 0, W, H);
+
+    const halo = ctx.createRadialGradient(540, 330, 40, 540, 330, 560);
+    halo.addColorStop(0, rgba(cyan, 0.18));
+    halo.addColorStop(1, rgba(cyan, 0));
+    ctx.fillStyle = halo;
+    ctx.fillRect(0, 0, W, H);
+
+    let seed = 11;
+    const rnd = () => {
+      seed = (seed * 9301 + 49297) % 233280;
+      return seed / 233280;
+    };
+    for (let i = 0; i < 120; i++) {
+      const x = rnd() * W;
+      const y = rnd() * (H * 0.9);
+      const r = 0.6 + rnd() * 1.8;
+      ctx.fillStyle = 'rgba(255,255,255,' + (0.1 + rnd() * 0.5).toFixed(2) + ')';
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    cardRoundRect(ctx, 34, 34, W - 68, H - 68, 46);
+    ctx.strokeStyle = rgba(cyan, 0.22);
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    const img = await avatarImage();
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(540, 330, 98, 0, Math.PI * 2);
+    ctx.clip();
+    ctx.drawImage(img, 442, 232, 196, 196);
+    ctx.restore();
+    ctx.beginPath();
+    ctx.arc(540, 330, 98, 0, Math.PI * 2);
+    ctx.strokeStyle = rgba(cyan, 0.4);
+    ctx.lineWidth = 3;
+    ctx.stroke();
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'alphabetic';
+
+    if ('letterSpacing' in ctx) ctx.letterSpacing = '10px';
+    ctx.fillStyle = rgba(dim, 0.95);
+    ctx.font = '600 24px ' + CARD_FONT;
+    ctx.fillText('BE HUMAN', 540, 122);
+    if ('letterSpacing' in ctx) ctx.letterSpacing = '0px';
+
+    ctx.fillStyle = rgba(dim, 0.8);
+    ctx.font = '500 26px ' + CARD_FONT;
+    ctx.fillText('地球居留记录', 540, 166);
+
+    const ok = res.ok;
+    const accent = ok ? cyan : '#ff8fa3';
+    const title = ok
+      ? (res.continuous ? '连续躲藏结束' : '暂时安全了')
+      : (res.aborted ? '主动现形' : '被发现了');
+
+    ctx.fillStyle = ok ? text : accent;
+    ctx.font = '800 62px ' + CARD_FONT;
+    ctx.fillText(title, 540, 604);
+
+    const big = String(res.minutes);
+    ctx.font = '800 152px ' + CARD_FONT;
+    const bigW = ctx.measureText(big).width;
+    ctx.font = '600 38px ' + CARD_FONT;
+    const unitW = ctx.measureText('分钟').width;
+    const gap = 16;
+    const startX = 540 - (bigW + gap + unitW) / 2;
+
+    ctx.textAlign = 'left';
+    ctx.font = '800 152px ' + CARD_FONT;
+    ctx.fillStyle = accent;
+    ctx.fillText(big, startX, 772);
+    ctx.font = '600 38px ' + CARD_FONT;
+    ctx.fillStyle = rgba(dim, 0.95);
+    ctx.fillText('分钟', startX + bigW + gap, 772);
+    ctx.textAlign = 'center';
+
+    const d = new Date(res.at);
+    const dateStr = ymd(d).replace(/-/g, '.');
+    const hours = ((Number(state.totalMinutes) || 0) / 60).toFixed(1);
+    const sub = ok
+      ? dateStr + ' · 连续 ' + streakDays() + ' 天 · 累计 ' + hours + ' 小时'
+      : dateStr + ' · 这一轮没有计入居留';
+
+    ctx.fillStyle = rgba(dim, 0.92);
+    ctx.font = '500 30px ' + CARD_FONT;
+    ctx.fillText(sub, 540, 890);
+
+    ctx.beginPath();
+    ctx.moveTo(250, 948);
+    ctx.lineTo(830, 948);
+    ctx.strokeStyle = rgba(dim, 0.28);
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    const quotes = ok ? SHARE_QUOTES_OK : SHARE_QUOTES_FAIL;
+    const quote = quotes[Math.floor(Math.random() * quotes.length)];
+    ctx.fillStyle = rgba(text, 0.94);
+    ctx.font = '400 34px ' + CARD_FONT;
+    const lines = cardWrap(ctx, quote, 720, 2);
+    lines.forEach((line, i) => ctx.fillText(line, 540, 1032 + i * 50));
+
+    ctx.fillStyle = rgba(dim, 0.78);
+    ctx.font = '500 26px ' + CARD_FONT;
+    ctx.fillText(ok ? '第 ' + (Number(state.success) || 0) + ' 次成功躲藏'
+      : '第 ' + (Number(state.failed) || 0) + ' 次被发现', 540, 1148);
+
+    ctx.fillStyle = rgba(dim, 0.85);
+    ctx.font = '500 26px ' + CARD_FONT;
+    ctx.fillText('behuman-108ad6.surge.sh', 540, 1292);
+
+    ctx.fillStyle = rgba(dim, 0.6);
+    ctx.font = '400 24px ' + CARD_FONT;
+    ctx.fillText('专注，是为了不被发现', 540, 1344);
+
+    return canvas;
+  }
+
+  async function saveShareCard() {
+    if (!lastResult) return;
+    const btn = $('#result-share');
+    const label = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '正在生成…';
+    try {
+      const canvas = await buildShareCard(lastResult);
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+      if (!blob) throw new Error('toBlob failed');
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const now = new Date();
+      const pad = (n) => String(n).padStart(2, '0');
+      a.href = url;
+      a.download = 'behuman-' + ymd(now) + '-' + pad(now.getHours()) + pad(now.getMinutes()) + pad(now.getSeconds()) + '.png';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+      toast('战绩卡已保存');
+    } catch (e) {
+      toast('战绩卡生成失败，请重试');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = label;
+    }
+  }
+
   document.addEventListener('visibilitychange', () => {
-    if (!focus.running || focus.phase !== 'focus' || focus.failing) return;
+    if (!focus.running || focus.phase !== 'focus' || focus.failing || focus.paused) return;
     if (document.hidden) {
       focus.hiddenAt = Date.now();
       return;
@@ -1278,6 +1640,39 @@
     }
   });
 
+  function setPauseUI(on) {
+    const btn = $('#focus-pause');
+    if (!btn) return;
+    btn.textContent = on ? '继续' : '暂停';
+    btn.setAttribute('aria-pressed', String(on));
+    const run = $('#focus-running');
+    if (run) run.classList.toggle('is-paused', on);
+    if (on) $('#focus-status').textContent = '已暂停 · 时间不会流逝';
+  }
+
+  function togglePause() {
+    if (!focus.running || focus.phase !== 'focus' || focus.failing) return;
+    if (settings.strictMode) { toast('严格模式下不能暂停'); return; }
+    if (!focus.paused) {
+      focus.paused = true;
+      focus.pausedAt = Date.now();
+      setPauseUI(true);
+      document.title = '⏸ 已暂停 · behuman';
+      saveLive();
+      sfx.select();
+      return;
+    }
+    /* 继续：把暂停的这段时间从 endAt 上补回来 */
+    focus.endAt += Math.max(0, Date.now() - focus.pausedAt);
+    focus.paused = false;
+    focus.pausedAt = 0;
+    setPauseUI(false);
+    $('#focus-status').textContent = focus.statuses[focus.statusIdx] || focus.statuses[0];
+    document.title = '🛸 专注中 ' + fmtTime(Math.max(0, focus.endAt - Date.now())) + ' · behuman';
+    saveLive();
+    sfx.select();
+  }
+
   $('#focus-warning-back').addEventListener('click', () => {
     $('#focus-warning').hidden = true;
     sfx.select();
@@ -1292,6 +1687,8 @@
       endFocus(false, true);
     }
   });
+
+  $('#focus-pause').addEventListener('click', togglePause);
 
   $('#break-skip').addEventListener('click', () => {
     if (focus.phase !== 'break') return;
@@ -1333,21 +1730,44 @@
 
   $('#focus-start').addEventListener('click', startFocus);
   $('#result-back').addEventListener('click', () => { closeModal('focus-result'); sfx.select(); });
+  $('#result-share').addEventListener('click', saveShareCard);
 
   /* ---------------- 设置 ---------------- */
   function syncSettingsUI() {
     $('#set-default-min').value = String(settings.defaultMin);
+    $('#set-daily-goal').value = String(settings.dailyGoal || 0);
     $('#set-sound').checked = !!settings.sound;
     $('#set-strict').checked = !!settings.strictMode;
     $('#set-rain').checked = !!settings.defaultWhiteNoise;
     $('#set-rain-vol').value = String(settings.rainVolume);
     $('#set-rain-vol-val').textContent = String(settings.rainVolume);
-    $('#set-bili-bgm-on').checked = !!settings.biliBgmOn;
-    $('#set-bili-vol').value = String(settings.biliBgmVolume);
-    $('#set-bili-vol-val').textContent = String(settings.biliBgmVolume);
+    $('#set-bili-muted').checked = !!settings.biliMuted;
+    syncMusicSourceUI();
+    syncThemeUI();
+    applyTheme(settings.theme);
     renderBiliList();
     syncBiliModeUI();
     syncMediaUI();
+  }
+
+  /* 背景音乐来源：本地 / B站，二选一 */
+  function syncMusicSourceUI() {
+    const src = settings.musicSource;
+    $$('#music-source-seg button').forEach(b => {
+      const on = b.dataset.src === src;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-pressed', String(on));
+    });
+    $$('.music-src').forEach(p => { p.hidden = p.dataset.srcPanel !== src; });
+  }
+
+  function syncThemeUI() {
+    const cur = settings.theme || 'night';
+    $$('#theme-grid .theme-card').forEach(card => {
+      const on = card.dataset.themeChoice === cur;
+      card.classList.toggle('is-active', on);
+      card.setAttribute('aria-pressed', String(on));
+    });
   }
 
   function mediaLabel(rec, emptyText) {
@@ -1368,8 +1788,10 @@
       const file = input.files && input.files[0];
       input.value = '';
       if (!file) return;
-      if (file.type && file.type.indexOf('audio/') !== 0) {
-        toast('请选择音频文件');
+      const isAudio = !file.type || file.type.indexOf('audio/') === 0;
+      const isMedia = isAudio || file.type === 'video/mp4' || /\.(mp4|m4a|mp3|wav|ogg)$/i.test(file.name);
+      if (!isMedia) {
+        toast('请选择音频文件或 MP4');
         return;
       }
       if (file.size > maxMB * 1024 * 1024) {
@@ -1465,7 +1887,7 @@
     refreshLabel();
     refreshSeg();
 
-    /* 点击三杠（或标签）展开/收起命名面板 */
+    /* 点击左侧图标（或标签）展开/收起命名面板 */
     const setExpanded = (open) => {
       editPanel.hidden = !open;
       card.classList.toggle('bili-card--open', open);
@@ -1522,7 +1944,7 @@
     $('.bili-item__up', card).addEventListener('click', () => moveCard(-1));
     $('.bili-item__down', card).addEventListener('click', () => moveCard(1));
 
-    /* 拖动排序：按住三杠才允许拖，与点击展开区分；真实拖动后抑制本次 click */
+    /* 拖动排序：按住左侧图标才允许拖，与点击展开区分；真实拖动后抑制本次 click */
     const grip = $('.bili-item__grip', card);
     grip.addEventListener('mousedown', () => { card.draggable = true; });
     card.addEventListener('dragstart', (e) => {
@@ -1571,6 +1993,12 @@
     saveSettings();
     toast('默认专注时长已更新');
   });
+  $('#set-daily-goal').addEventListener('change', (e) => {
+    settings.dailyGoal = Number(e.target.value) || 0;
+    saveSettings();
+    renderProfile();
+    toast(settings.dailyGoal ? ('每日目标设为 ' + settings.dailyGoal + ' 分钟') : '已关闭每日目标');
+  });
   $('#set-sound').addEventListener('change', (e) => {
     settings.sound = e.target.checked;
     saveSettings();
@@ -1582,6 +2010,21 @@
     if (settings.sound) sfx.select();
     toast(settings.strictMode ? '严格模式已开启：离开 3 秒即失败' : '已切回宽松模式：累计离开 3 分钟失败');
   });
+  const themeGrid = $('#theme-grid');
+  if (themeGrid) {
+    themeGrid.addEventListener('click', (e) => {
+      const card = e.target.closest('[data-theme-choice]');
+      if (!card) return;
+      const name = card.dataset.themeChoice;
+      if (THEMES.indexOf(name) < 0 || name === settings.theme) return;
+      settings.theme = name;
+      saveSettings();
+      applyTheme(name);
+      syncThemeUI();
+      if (settings.sound) sfx.select();
+      toast('已切换到「' + card.querySelector('strong').textContent + '」');
+    });
+  }
   $('#set-rain').addEventListener('change', (e) => {
     settings.defaultWhiteNoise = e.target.checked;
     saveSettings();
@@ -1593,16 +2036,36 @@
     $('#set-rain-vol-val').textContent = String(v);
     saveSettings();
   });
-  $('#set-bili-bgm-on').addEventListener('change', (e) => {
-    settings.biliBgmOn = e.target.checked;
+  /* ---------------- 设置页签 / 音乐来源 ---------------- */
+  function switchSettingsTab(name) {
+    $$('.settings-tab').forEach(b => {
+      const on = b.dataset.tab === name;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-selected', String(on));
+    });
+    $$('.settings-panel').forEach(p => {
+      const on = p.dataset.panel === name;
+      p.classList.toggle('active', on);
+      p.hidden = !on;
+    });
+  }
+  $$('.settings-tab').forEach(b => b.addEventListener('click', () => switchSettingsTab(b.dataset.tab)));
+  $('#music-source-seg').addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-src]');
+    if (!b) return;
+    settings.musicSource = b.dataset.src;
     saveSettings();
+    syncMusicSourceUI();
     if (settings.sound) sfx.select();
   });
-  $('#set-bili-vol').addEventListener('input', (e) => {
-    const v = Math.max(0, Math.min(100, Number(e.target.value) || 0));
-    settings.biliBgmVolume = v;
-    $('#set-bili-vol-val').textContent = String(v);
+  $('#about-feedback').addEventListener('click', () => {
+    closeModal('modal-settings');
+    openModal('modal-feedback');
+  });
+  $('#set-bili-muted').addEventListener('change', (e) => {
+    settings.biliMuted = !!e.target.checked;
     saveSettings();
+    toast(settings.biliMuted ? 'B站音乐将静音播放' : 'B站音乐将播放原声');
   });
   $('#set-replay').addEventListener('click', () => {
     closeModal('modal-settings');
@@ -1621,7 +2084,7 @@
     Object.keys(KEY).forEach(k => store.remove(KEY[k]));
     media.clear();
     state = freshState();
-    settings = Object.assign({}, SETTINGS_DEFAULT);
+    settings = normalizeSettings({});
     renderStats();
     syncSettingsUI();
     renderAccountUI();
@@ -1631,9 +2094,11 @@
 
   /* ---------------- 数据导出 / 导入 ---------------- */
   function exportData() {
+    settings.lastBackupAt = Date.now();
+    saveSettings();
     const payload = {
       app: 'behuman',
-      version: 2.49,
+      version: APP_VERSION,
       exportedAt: new Date().toISOString(),
       account: accountName || '',
       state: state,
@@ -1654,6 +2119,30 @@
     toast('备份已导出，妥善保存');
   }
   $('#data-export').addEventListener('click', exportData);
+
+  /* 数据只在本机：超过一周没导出、且已经积累了一些时长，就温和提醒一次 */
+  function maybePromptBackup() {
+    if (!state || !(Number(state.totalMinutes) > 60)) return;
+    if (focus.running || !$('#app') || $('#app').hidden) return;
+    const now = Date.now();
+    if (settings.lastBackupAt && now - settings.lastBackupAt < 7 * 86400000) return;
+    if (settings.lastBackupPromptAt && now - settings.lastBackupPromptAt < 3 * 86400000) return;
+    settings.lastBackupPromptAt = now;
+    saveSettings();
+    $('#backup-text').innerHTML =
+      '你已经在地球居留 <strong>' + fmtDuration(state.totalMinutes) + '</strong>，但还没有最近的备份。' +
+      '记录只存在这台设备，换设备或清理浏览器前建议导出一份。';
+    openModal('modal-backup');
+  }
+  $('#backup-now').addEventListener('click', () => {
+    closeModal('modal-backup');
+    exportData();
+  });
+  $('#backup-later').addEventListener('click', () => {
+    closeModal('modal-backup');
+    toast('记得找时间备份');
+  });
+
   $('#data-import').addEventListener('click', () => $('#data-import-file').click());
   $('#data-import-file').addEventListener('change', (e) => {
     const file = e.target.files && e.target.files[0];
@@ -1667,21 +2156,40 @@
         toast('这不是 behuman 的备份文件');
         return;
       }
-      if (!confirm('导入会覆盖当前身份的记录、设置与日记，确定继续吗？')) return;
+      const v = Number(data.version) || 0;
+      const count = Array.isArray(data.state.history) ? data.state.history.length : 0;
+      const mins = Math.max(0, Math.round(Number(data.state.totalMinutes) || 0));
+      let when = '';
+      if (data.exportedAt) {
+        const d = new Date(data.exportedAt);
+        if (!isNaN(d.getTime())) when = ' · ' + d.getFullYear() + '/' + (d.getMonth() + 1) + '/' + d.getDate();
+      }
+      let msg = '备份 v' + (v || '未知') + ' · ' + count + ' 条记录 · 累计 ' + mins + ' 分钟' + when +
+        '\n\n导入会覆盖当前身份的记录、设置与日记，确定继续吗？';
+      if (!v) msg = '注意：备份缺少版本号，可能不完整。\n\n' + msg;
+      else if (v > Number(APP_VERSION)) {
+        msg = '注意：备份来自更高的 v' + v + '（当前 v' + APP_VERSION + '），部分字段可能不兼容。\n\n' + msg;
+      }
+      if (!confirm(msg)) return;
       const nextState = Object.assign(freshState(), data.state);
       if (!nextState.daily || typeof nextState.daily !== 'object') nextState.daily = {};
       if (!Array.isArray(nextState.history)) nextState.history = [];
+      if (!nextState.achievements || typeof nextState.achievements !== 'object') nextState.achievements = {};
+      if (!Array.isArray(nextState.days)) nextState.days = [];
       store.set(KEY.state, nextState);
-      store.set(KEY.settings, Object.assign({}, SETTINGS_DEFAULT, data.settings || {}));
+      store.set(KEY.settings, normalizeSettings(data.settings || {}));
       if (Array.isArray(data.notes)) store.set(KEY.notes, data.notes);
-      if (data.profile) store.set(KEY.profile, data.profile);
+      if (data.profile && typeof data.profile === 'object' && !Array.isArray(data.profile)) {
+        store.set(KEY.profile, data.profile);
+      }
       state = nextState;
-      settings = Object.assign({}, SETTINGS_DEFAULT, data.settings || {});
+      settings = normalizeSettings(data.settings || {});
       renderStats();
       syncSettingsUI();
+      renderProfile();
       renderAccountUI();
       sfx.success();
-      toast('导入完成');
+      toast('导入完成，共 ' + count + ' 条记录');
     };
     reader.readAsText(file);
   });
@@ -1769,7 +2277,6 @@
    * 注意：v2.36 起主菜单已移除书架入口，本模块保留备用
    * **************************************************************** */
   const BOOK_ARTICLES = Array.isArray(window.BH_ARTICLES) ? window.BH_ARTICLES : [];
-  const BOOK_COLORS = ['#7d3a30', '#2f5a5e', '#5c4877', '#8a6224', '#36507a', '#6a3d52'];
   const bookState = {
     view: 'menu',        // menu | list | reader | notebook
     article: null,
@@ -1788,22 +2295,6 @@
     ));
   }
   const isNarrowBook = () => window.matchMedia('(max-width: 760px)').matches;
-
-  /* ---------- 书架外观 ---------- */
-  function renderShelf() {
-    const box = $('#shelf-books');
-    if (!box) return;
-    let html = '';
-    BOOK_ARTICLES.forEach((a, i) => {
-      const h = 58 + ((i * 17) % 30);
-      html += '<button class="book-spine" type="button" data-book="' + i +
-        '" style="--spine:' + BOOK_COLORS[i % BOOK_COLORS.length] + ';--h:' + h + 'px" title="' +
-        escHtml(a.title) + '"><span>' + escHtml(a.title) + '</span></button>';
-    });
-    html += '<button class="book-spine book-spine--note" type="button" data-book="note"' +
-      ' style="--spine:#1f5f6b;--h:78px" title="日记 · 随笔"><span>日记 · 随笔</span></button>';
-    box.innerHTML = html;
-  }
 
   /* ---------- 书本通用 ---------- */
   function setBookHeads(left, right) {
@@ -2129,7 +2620,11 @@
   $('#btn-bedroom').addEventListener('click', enterBedroom);
   $('#bedroom-back').addEventListener('click', leaveBedroom);
   $('#bedroom-shelf').addEventListener('click', openBook);  /* ★★★【书架入口 · 卧室右上角】事件绑定 → 打开书本弹窗 ★★★ */
-  $('#btn-settings').addEventListener('click', () => { syncSettingsUI(); openModal('modal-settings'); });
+  $('#btn-settings').addEventListener('click', () => {
+    syncSettingsUI();
+    switchSettingsTab('focus');
+    openModal('modal-settings');
+  });
   $('#btn-feedback').addEventListener('click', () => openModal('modal-feedback'));
 
   /* ---------------- 登录 / 注册 ---------------- */
@@ -2312,6 +2807,139 @@
     while (has(ymd(d)) && n < 3650) { n++; d.setDate(d.getDate() - 1); }
     return n;
   }
+  /* ---------------- 洞察与成就 ---------------- */
+  const ACHIEVEMENTS = [
+    { id: 'first', icon: '🛸', name: '第一次躲藏', desc: '完成 1 次专注', test: s => (s.sessions || 0) >= 1 },
+    { id: 'ten', icon: '🙈', name: '骗过人类', desc: '成功 10 次', test: s => (s.success || 0) >= 10 },
+    { id: 'fifty', icon: '🌍', name: '老练的潜伏者', desc: '成功 50 次', test: s => (s.success || 0) >= 50 },
+    { id: 'deep', icon: '🕳️', name: '深度潜伏', desc: '单次 ≥ 60 分钟', test: s => (s.longestMinutes || 0) >= 60 },
+    { id: 'tenh', icon: '⏳', name: '地球常客', desc: '累计专注 10 小时', test: s => (s.totalMinutes || 0) >= 600 },
+    { id: 'streak3', icon: '🌙', name: '三天不出门', desc: '连续 3 天有记录', test: (s, c) => c.streak >= 3 },
+    { id: 'streak7', icon: '✨', name: '一周隐形', desc: '连续 7 天有记录', test: (s, c) => c.streak >= 7 },
+    { id: 'night', icon: '🌃', name: '午夜观察者', desc: '0–6 点完成一次', test: (s, c) => c.night },
+    { id: 'strict', icon: '🎯', name: '刀尖上跳舞', desc: '严格模式完成一次', test: (s, c) => c.strict },
+    { id: 'recorder', icon: '📓', name: '记录员', desc: '累计 20 条明细', test: s => (s.history || []).length >= 20 }
+  ];
+  function achievementCtx() {
+    const hist = Array.isArray(state.history) ? state.history : [];
+    const night = hist.some(r => r.ok && r.mins && new Date(r.at - r.mins * 60000).getHours() < 6);
+    const strict = hist.some(r => r.ok && r.strict);
+    return { streak: streakDays(), night: night, strict: strict };
+  }
+  function checkAchievements(notify) {
+    if (!state.achievements || typeof state.achievements !== 'object') state.achievements = {};
+    const ctx = achievementCtx();
+    const newly = [];
+    ACHIEVEMENTS.forEach(a => {
+      if (!state.achievements[a.id] && a.test(state, ctx)) {
+        state.achievements[a.id] = Date.now();
+        newly.push(a);
+      }
+    });
+    if (newly.length) {
+      saveState();
+      if (notify) newly.forEach((a, i) => setTimeout(() => toast('成就解锁 · ' + a.name), 500 + i * 1100));
+    }
+  }
+  function renderInsights() {
+    const now = new Date();
+    const end = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const dow = (end.getDay() + 6) % 7;
+    const weekStart = new Date(end);
+    weekStart.setDate(end.getDate() - dow);
+    let heat = '';
+    let active = 0;
+    for (let w = 4; w >= 0; w--) {
+      for (let d = 0; d < 7; d++) {
+        const dt = new Date(weekStart);
+        dt.setDate(weekStart.getDate() - w * 7 + d);
+        const key = ymd(dt);
+        const v = Number((state.daily && state.daily[key]) || 0);
+        const future = dt > end;
+        const lv = v <= 0 ? 0 : v < 25 ? 1 : v < 60 ? 2 : v < 120 ? 3 : 4;
+        if (v > 0) active++;
+        heat += '<i class="lv' + lv + (key === ymd(end) ? ' is-today' : '') + '"' +
+          (future ? '' : ' title="' + key + '：' + v + ' 分钟"') + '></i>';
+      }
+    }
+    const heatBox = $('#insight-heat');
+    if (heatBox) heatBox.innerHTML = heat;
+    const heatSum = $('#insight-heat-sum');
+    if (heatSum) heatSum.textContent = active ? ('共 ' + active + ' 天有记录') : '还没有记录';
+
+    let total30 = 0;
+    let best30 = 0;
+    for (let i = 29; i >= 0; i--) {
+      const dt = new Date(end);
+      dt.setDate(end.getDate() - i);
+      const v = Number((state.daily && state.daily[ymd(dt)]) || 0);
+      total30 += v;
+      best30 = Math.max(best30, v);
+    }
+    const recs = (state.history || []).filter(r => r.at >= end.getTime() - 30 * 86400000);
+    const okRecs = recs.filter(r => r.ok);
+    const rate = recs.length ? Math.round(okRecs.length / recs.length * 100) : null;
+    const sumOk = okRecs.reduce((a, r) => a + (r.mins || 0), 0);
+    const avg = okRecs.length ? Math.round(sumOk / okRecs.length) : 0;
+    const statsBox = $('#insight-stats');
+    if (statsBox) {
+      statsBox.innerHTML =
+        '<div><strong>' + (total30 >= 60 ? (Math.round(total30 / 6) / 10) + ' 小时' : total30 + ' 分') + '</strong><small>近 30 天</small></div>' +
+        '<div><strong>' + (rate == null ? '—' : rate + '%') + '</strong><small>完成率</small></div>' +
+        '<div><strong>' + (avg ? avg + ' 分' : '—') + '</strong><small>平均单次</small></div>' +
+        '<div><strong>' + (best30 ? best30 + ' 分' : '—') + '</strong><small>最佳单日</small></div>';
+    }
+
+    const slots = [
+      { lo: 0, hi: 6, label: '凌晨 0–6' },
+      { lo: 6, hi: 12, label: '上午 6–12' },
+      { lo: 12, hi: 18, label: '下午 12–18' },
+      { lo: 18, hi: 24, label: '晚上 18–24' }
+    ];
+    const vals = slots.map(() => 0);
+    (state.history || []).forEach(r => {
+      if (!r.mins) return;
+      const h = new Date(r.at - r.mins * 60000).getHours();
+      for (let i = 0; i < slots.length; i++) {
+        if (h >= slots[i].lo && h < slots[i].hi) { vals[i] += r.mins; break; }
+      }
+    });
+    const maxSlot = Math.max(1, ...vals);
+    const slotBox = $('#insight-slots');
+    if (slotBox) {
+      slotBox.innerHTML = slots.map((s, i) =>
+        '<div class="slot-row"><span>' + s.label + '</span>' +
+        '<span class="slot-row__bar"><i style="width:' + (vals[i] ? Math.max(4, Math.round(vals[i] / maxSlot * 100)) : 0) + '%"></i></span>' +
+        '<span class="slot-row__mins">' + (vals[i] ? fmtDuration(vals[i]) : '—') + '</span></div>'
+      ).join('');
+    }
+  }
+  function renderAchievements() {
+    const box = state.achievements || {};
+    const got = ACHIEVEMENTS.filter(a => box[a.id]).length;
+    const count = $('#profile-ach-count');
+    if (count) count.textContent = got + '/' + ACHIEVEMENTS.length;
+    const grid = $('#achieve-grid');
+    if (!grid) return;
+    grid.innerHTML = ACHIEVEMENTS.map(a => {
+      const t = box[a.id];
+      const d = t ? new Date(t) : null;
+      return '<div class="ach' + (t ? ' is-on' : '') + '">' +
+        '<span class="ach__icon">' + a.icon + '</span>' +
+        '<div class="ach__body"><strong>' + a.name + '</strong><small>' + a.desc + '</small></div>' +
+        (t ? '<span class="ach__date">' + (d.getMonth() + 1) + '/' + d.getDate() + '</span>' : '') +
+      '</div>';
+    }).join('');
+  }
+  function switchProfileTab(name) {
+    $$('.profile-tab').forEach(b => {
+      const on = b.dataset.ptab === name;
+      b.classList.toggle('is-active', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    $$('.profile-pane').forEach(p => { p.hidden = p.dataset.pane !== name; });
+  }
+
   function chartSVG(days) {
     const CW = 520, CH = 170, base = 126, maxH = 92, pad = 10, bw = 46;
     const gap = (CW - pad * 2 - bw * 7) / 6;
@@ -2348,6 +2976,11 @@
     const d = new Date(ts);
     return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
   }
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, c => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[c]));
+  }
   function pushHistory(rec) {
     if (!Array.isArray(state.history)) state.history = [];
     state.history.push(rec);
@@ -2368,12 +3001,17 @@
     }
     box.innerHTML = list.map(r => {
       const label = HISTORY_LABEL[r.reason] || (r.ok ? '完成' : '中断');
+      const note = (r.note || '').trim();
       return '<div class="log-item">' +
         '<span class="log-item__time">' + logTime(r.at) + '</span>' +
         '<span class="log-item__mins">' + (r.mins ? r.mins + ' 分钟' : '未计入') + '</span>' +
         '<span class="log-item__tag ' + (r.ok ? 'is-ok' : 'is-bad') + '">' +
           (r.rounds > 1 ? label + ' · ' + r.rounds + ' 轮' : label) + '</span>' +
+        '<button class="log-item__edit" type="button" data-edit="' + r.at + '" aria-label="编辑备注" title="编辑备注">' +
+          '<svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16v4z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M13.5 6.5l4 4" fill="none" stroke="currentColor" stroke-width="1.7"/></svg>' +
+        '</button>' +
         '<button class="log-item__del" type="button" data-at="' + r.at + '" aria-label="删除这条记录">×</button>' +
+        (note ? '<span class="log-item__note">' + escapeHtml(note) + '</span>' : '') +
       '</div>';
     }).join('');
   }
@@ -2406,6 +3044,28 @@
     renderProfile();
     toast('已删除这条记录');
   }
+  let editingLogAt = 0;
+  function openLogNote(at) {
+    const rec = (state.history || []).find(r => r.at === at);
+    if (!rec) return;
+    editingLogAt = at;
+    $('#log-note-input').value = rec.note || '';
+    openModal('modal-log-edit');
+    setTimeout(() => $('#log-note-input').focus(), 80);
+  }
+  function saveLogNote() {
+    const rec = (state.history || []).find(r => r.at === editingLogAt);
+    if (!rec) { closeModal('modal-log-edit'); return; }
+    rec.note = ($('#log-note-input').value || '').trim().slice(0, 40);
+    saveState();
+    renderHistory();
+    closeModal('modal-log-edit');
+    toast(rec.note ? '备注已保存' : '备注已清空');
+  }
+  $('#log-note-save').addEventListener('click', saveLogNote);
+  $('#log-note-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); saveLogNote(); }
+  });
   function addManualSession(raw) {
     const m = Math.round(Number(raw));
     if (!m || m < 1 || m > 600) { toast('请输入 1–600 分钟'); return; }
@@ -2418,6 +3078,7 @@
     state.sessions = (state.sessions || 0) + 1;
     state.longestMinutes = Math.max(state.longestMinutes || 0, m);
     pushHistory({ at: Date.now(), mins: m, ok: true, rounds: 1, reason: 'manual' });
+    checkAchievements(true);
     saveState();
     renderStats();
     renderProfile();
@@ -2436,6 +3097,20 @@
       '<div><strong>' + fmtDuration(state.totalMinutes) + '</strong><small>专注时长</small></div>' +
       '<div title="主动放弃、被发现或离开超时的次数"><strong>' + breaks + ' 次</strong><small>断开次数</small></div>' +
       '<div><strong>' + streakDays() + ' 天</strong><small>连续躲藏</small></div>';
+    const goal = Number(settings.dailyGoal) || 0;
+    const goalBox = $('#profile-goal');
+    if (goalBox) {
+      if (goal > 0) {
+        const done = Number((state.daily || {})[today()]) || 0;
+        const pct = Math.min(100, Math.round(done / goal * 100));
+        goalBox.hidden = false;
+        goalBox.classList.toggle('is-done', done >= goal);
+        $('#profile-goal-num').textContent = done + ' / ' + goal + ' 分钟' + (done >= goal ? ' · 达成' : '');
+        $('#profile-goal-bar').style.width = pct + '%';
+      } else {
+        goalBox.hidden = true;
+      }
+    }
     const days = weekDays();
     const total = days.reduce((a, b) => a + b.value, 0);
     $('#profile-week-sum').textContent = total
@@ -2443,12 +3118,16 @@
       : '还没有记录';
     $('#profile-chart').innerHTML = chartSVG(days);
     renderHistory();
+    checkAchievements(false);
+    renderInsights();
+    renderAchievements();
     $('#profile-auth').hidden = !!accountName;
     $('#profile-logout').hidden = !accountName;
     renderAvatar();
   }
   function openProfile() {
     renderProfile();
+    switchProfileTab('overview');
     openModal('modal-profile');
   }
   function openAuth(mode) {
@@ -2475,8 +3154,10 @@
   const profileLogList = $('#profile-log-list');
   if (profileLogList) {
     profileLogList.addEventListener('click', (e) => {
-      const btn = e.target.closest('.log-item__del');
-      if (btn) deleteHistory(Number(btn.dataset.at));
+      const del = e.target.closest('.log-item__del');
+      if (del) { deleteHistory(Number(del.dataset.at)); return; }
+      const edit = e.target.closest('.log-item__edit');
+      if (edit) openLogNote(Number(edit.dataset.edit));
     });
   }
   const profileLogAdd = $('#profile-log-add');
@@ -2486,6 +3167,9 @@
       if (e.key === 'Enter') { e.preventDefault(); addManualSession($('#profile-log-min').value); }
     });
   }
+  $$('.profile-tab').forEach(btn => {
+    btn.addEventListener('click', () => switchProfileTab(btn.dataset.ptab));
+  });
 
   /* ---------------- 断线恢复 ---------------- */
   let pendingLive = null;
@@ -2496,7 +3180,10 @@
     const live = store.get(KEY.live, null);
     if (!live) return;
     if (live.phase !== 'focus') { store.remove(KEY.live); return; }
-    const remain = live.endAt - Date.now();
+    const frozenRemain = live.paused
+      ? live.endAt - (live.pausedAt || live.savedAt || Date.now())
+      : live.endAt - Date.now();
+    const remain = frozenRemain;
     /* 超时 2 分钟以上不再允许「一键补回整段时长」 */
     if (remain <= -2 * 60000) {
       store.remove(KEY.live);
@@ -2522,7 +3209,10 @@
     toast('已经放弃这次躲藏');
   });
   function resumeLiveSession(live) {
-    if (live.endAt - Date.now() <= -2 * 60000) {
+    const frozenRemain = live.paused
+      ? live.endAt - (live.pausedAt || live.savedAt || Date.now())
+      : live.endAt - Date.now();
+    if (frozenRemain <= -2 * 60000) {
       clearLive();
       toast('这次躲藏已经超时，没有计入');
       return;
@@ -2536,7 +3226,11 @@
     focus.totalRounds = live.totalRounds ? live.totalRounds : Infinity;
     focus.minutes = live.minutes;
     focus.totalMs = live.totalMs || live.minutes * 60000;
-    focus.endAt = live.endAt;
+    /* 暂停状态刷新后仍然冻结：把剩余时间平移到「现在」 */
+    focus.endAt = live.paused
+      ? Date.now() + Math.max(0, frozenRemain)
+      : live.endAt;
+    focus.task = live.task || '';
     focus.cycleMinutes = live.cycleMinutes || 0;
     focus.risk = 0;
     focus.hiddenAt = 0;
@@ -2544,11 +3238,20 @@
     focus.sessionStart = live.sessionStart || Date.now();
     focus.statusIdx = 0;
     paintFocusRun();
-    document.title = '🛸 专注中 ' + fmtTime(Math.max(0, focus.endAt - Date.now())) + ' · behuman';
+    if (live.paused) {
+      focus.paused = true;
+      focus.pausedAt = Date.now();
+      setPauseUI(true);
+      document.title = '⏸ 已暂停 · behuman';
+    } else {
+      focus.paused = false;
+      focus.pausedAt = 0;
+      document.title = '🛸 专注中 ' + fmtTime(Math.max(0, focus.endAt - Date.now())) + ' · behuman';
+    }
     startFocusTimers();
     startBgm();
     saveLive();
-    toast('接着躲，别出声');
+    toast(live.paused ? '已接上，仍然停在暂停处' : '接着躲，别出声');
   }
 
   $('#auth-submit').addEventListener('click', async () => {
@@ -2588,5 +3291,12 @@
   } else {
     $('#app').hidden = true;
     intro.play();
+  }
+
+  /* ---------------- PWA ---------------- */
+  if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('sw.js').catch(() => {});
+    });
   }
 })();
